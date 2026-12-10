@@ -351,16 +351,29 @@ function draw(now) {
   if (state === "ended") {
     const k = Math.min(1, (now - endInfo.t0) / 350);
     ctx.fillStyle = `rgba(12,5,30,${0.82 * k})`; ctx.fillRect(0, 0, W, H);
-    ctx.globalAlpha = k; ctx.textAlign = "center"; ctx.fillStyle = "#fff";
-    ctx.font = `900 ${Math.round(Math.min(44, W * 0.1))}px system-ui, sans-serif`;
-    ctx.fillText(endInfo.won ? "Level complete!" : "So close!", W / 2, H * 0.32);
-    ctx.font = `600 ${Math.round(Math.min(20, W * 0.05))}px system-ui, sans-serif`; ctx.fillStyle = "#d9c6ff";
-    ctx.fillText(endInfo.won ? "500 more levels are waiting." : "Keep going in the full game.", W / 2, H * 0.32 + 44);
-    drawGem(GOAL_TYPE, W / 2, H * 0.47, Math.min(48, W * 0.12) * (1 + 0.06 * Math.sin(now / 200)));
-    ctaRect = button("PLAY NOW", W / 2, H * 0.63, Math.min(260, W * 0.7), 62, true);
+    // stack everything vertically so nothing overlaps on short screens
+    const titleSize = Math.round(Math.min(44, W * 0.1, H * 0.07));
+    const subSize = Math.round(Math.min(20, W * 0.05, H * 0.035));
+    const gemR = Math.min(40, W * 0.1, H * 0.06);
+    const btnH = Math.min(62, H * 0.09);
+    const gap = Math.min(28, H * 0.04);
+    const total = titleSize + 12 + subSize + gap + gemR * 2 + gap + btnH + gap + 16;
+    let y = (H - total) / 2;
+
+    ctx.globalAlpha = k; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillStyle = "#fff";
+    ctx.font = `900 ${titleSize}px system-ui, sans-serif`;
+    ctx.fillText(endInfo.won ? "Level complete!" : "So close!", W / 2, y + titleSize / 2);
+    y += titleSize + 12;
+    ctx.font = `600 ${subSize}px system-ui, sans-serif`; ctx.fillStyle = "#d9c6ff";
+    ctx.fillText(endInfo.won ? "500 more levels are waiting." : "Keep going in the full game.", W / 2, y + subSize / 2);
+    y += subSize + gap;
+    drawGem(GOAL_TYPE, W / 2, y + gemR, gemR);
+    y += gemR * 2 + gap;
+    ctaRect = button("PLAY NOW", W / 2, y + btnH / 2, Math.min(260, W * 0.7), btnH, true);
+    y += btnH + gap;
     ctx.font = `600 16px system-ui, sans-serif`; ctx.fillStyle = "rgba(255,255,255,0.7)";
-    ctx.fillText("Replay", W / 2, H * 0.63 + 64);
-    replayRect = { x: W / 2 - 50, y: H * 0.63 + 48, w: 100, h: 32 };
+    ctx.fillText("Replay", W / 2, y + 8);
+    replayRect = { x: W / 2 - 50, y: y - 8, w: 100, h: 32 };
     ctx.globalAlpha = 1;
   }
 }
