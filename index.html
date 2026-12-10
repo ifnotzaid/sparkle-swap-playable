@@ -1,0 +1,417 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Sparkle Swap - playable ad</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #1b1036; touch-action: none;
+    -webkit-user-select: none; user-select: none; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+"use strict";
+// ---- Config ----
+const STORE_URL = "https://example.com/store";
+const COLS = 7, ROWS = 7, TYPES = 5;
+const GOAL_TYPE = 0, GOAL_COUNT = 15, MOVES = 12, SESSION_SECONDS = 35, HINT_AFTER_MS = 3500;
+const COLORS = [
+  ["#ff5d7a", "#c21e4a"],  // 0 ruby circle (the goal)
+  ["#ffd23f", "#d99a00"],  // 1 topaz diamond
+  ["#4cc9f0", "#1d6fa5"],  // 2 sapphire square
+  ["#7bd389", "#2e8b57"],  // 3 emerald triangle
+  ["#c77dff", "#7b2cbf"],  // 4 amethyst hexagon
+];
+
+// ---- Board logic ----
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6D2B79F5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+let rand = mulberry32(Number(new URLSearchParams(location.search).get("seed")) || 20261210);
+
+const types = (b) => b.map((row) => row.map((g) => (g ? g.t : -1)));
+
+function findMatches(grid) {
+  const hit = new Set();
+  for (let r = 0; r < ROWS; r++) {
+    let run = 1;
+    for (let c = 1; c <= COLS; c++) {
+      if (c < COLS && grid[r][c] >= 0 && grid[r][c] === grid[r][c - 1]) run++;
+      else { if (run >= 3) for (let k = c - run; k < c; k++) hit.add(r + "," + k); run = 1; }
+    }
+  }
+  for (let c = 0; c < COLS; c++) {
+    let run = 1;
+    for (let r = 1; r <= ROWS; r++) {
+      if (r < ROWS && grid[r][c] >= 0 && grid[r][c] === grid[r - 1][c]) run++;
+      else { if (run >= 3) for (let k = r - run; k < r; k++) hit.add(k + "," + c); run = 1; }
+    }
+  }
+  return hit;
+}
+
+function swapped(grid, a, b) {
+  const g = grid.map((row) => row.slice());
+  const t = g[a.r][a.c]; g[a.r][a.c] = g[b.r][b.c]; g[b.r][b.c] = t;
+  return g;
+}
+
+// returns a swap that makes a match (prefers the goal colour), or null
+function findMove(grid) {
+  let fallback = null;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    for (const [dr, dc] of [[0, 1], [1, 0]]) {
+      const b = { r: r + dr, c: c + dc };
+      if (b.r >= ROWS || b.c >= COLS) continue;
+      const g = swapped(grid, { r, c }, b);
+      const m = findMatches(g);
+      if (!m.size) continue;
+      const move = { a: { r, c }, b };
+      if ([...m].some((k) => { const [mr, mc] = k.split(",").map(Number); return g[mr][mc] === GOAL_TYPE; })) return move;
+      fallback = fallback || move;
+    }
+  }
+  return fallback;
+}
+
+// random board with no matches and at least one possible move
+function newGrid() {
+  for (;;) {
+    const g = [];
+    for (let r = 0; r < ROWS; r++) {
+      g.push([]);
+      for (let c = 0; c < COLS; c++) {
+        let t;
+        do { t = Math.floor(rand() * TYPES); }
+        while ((c >= 2 && g[r][c - 1] === t && g[r][c - 2] === t) || (r >= 2 && g[r - 1][c] === t && g[r - 2][c] === t));
+        g[r].push(t);
+      }
+    }
+    if (findMove(g)) return g;
+  }
+}
+
+// ---- Game state ----
+const canvas = document.getElementById("c");
+const ctx = canvas.getContext("2d");
+let W = 0, H = 0, DPR = 1, cell = 0, ox = 0, oy = 0;
+let board, state, collected, movesLeft, startTime, lastInput, selected, combo, floaters, particles, tweens, endInfo, ctaRect, replayRect;
+
+function reset() {
+  board = newGrid().map((row) => row.map((t) => ({ t, x: 0, y: 0, s: 1, a: 1 })));
+  state = "idle"; collected = 0; movesLeft = MOVES; startTime = performance.now(); lastInput = startTime;
+  selected = null; combo = 0; floaters = []; particles = []; tweens = []; endInfo = null;
+}
+
+function tween(obj, prop, to, ms, ease = (t) => 1 - Math.pow(1 - t, 3)) {
+  return new Promise((done) => tweens.push({ obj, prop, from: obj[prop], to, ms, t0: performance.now(), ease, done }));
+}
+function runTweens(now) {
+  tweens = tweens.filter((tw) => {
+    const k = Math.min(1, (now - tw.t0) / tw.ms);
+    tw.obj[tw.prop] = tw.from + (tw.to - tw.from) * tw.ease(k);
+    if (k >= 1) { tw.done(); return false; }
+    return true;
+  });
+}
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const bounce = (t) => { const s = 1.70158 * 1.2; return 1 + (s + 1) * Math.pow(t - 1, 3) + s * Math.pow(t - 1, 2); };
+
+async function trySwap(a, b) {
+  if (state !== "idle") return;
+  state = "busy"; selected = null; lastInput = performance.now();
+  const ga = board[a.r][a.c], gb = board[b.r][b.c];
+  const dx = (b.c - a.c), dy = (b.r - a.r);
+  await Promise.all([tween(ga, "x", dx, 160), tween(ga, "y", dy, 160), tween(gb, "x", -dx, 160), tween(gb, "y", -dy, 160)]);
+  board[a.r][a.c] = gb; board[b.r][b.c] = ga;
+  ga.x = ga.y = gb.x = gb.y = 0;
+  if (!findMatches(types(board)).size) {  // no match, swap back
+    board[a.r][a.c] = ga; board[b.r][b.c] = gb;
+    ga.x = dx; ga.y = dy; gb.x = -dx; gb.y = -dy;
+    await Promise.all([tween(ga, "x", 0, 200, bounce), tween(ga, "y", 0, 200, bounce), tween(gb, "x", 0, 200, bounce), tween(gb, "y", 0, 200, bounce)]);
+    state = "idle";
+    return;
+  }
+  movesLeft--;
+  combo = 0;
+  await resolve();
+  if (collected >= GOAL_COUNT) return end(true);
+  if (movesLeft <= 0) return end(false);
+  if (!findMove(types(board))) await shuffle();
+  state = "idle";
+}
+
+async function resolve() {
+  for (;;) {
+    const hits = findMatches(types(board));
+    if (!hits.size) return;
+    combo++;
+    let goalHits = 0;
+    const pops = [];
+    for (const k of hits) {
+      const [r, c] = k.split(",").map(Number);
+      const g = board[r][c];
+      if (g.t === GOAL_TYPE) goalHits++;
+      burst(c, r, g.t);
+      pops.push(tween(g, "s", 0, 180));
+    }
+    await Promise.all(pops);
+    for (const k of hits) { const [r, c] = k.split(",").map(Number); board[r][c] = null; }
+    collected = Math.min(GOAL_COUNT, collected + goalHits);
+    if (combo >= 2) floaters.push({ text: combo >= 4 ? "INCREDIBLE!" : combo === 3 ? "AMAZING!" : "GREAT!", t0: performance.now() });
+    await gravity();
+  }
+}
+
+async function gravity() {
+  const falls = [];
+  for (let c = 0; c < COLS; c++) {
+    let write = ROWS - 1;
+    for (let r = ROWS - 1; r >= 0; r--) {
+      const g = board[r][c];
+      if (!g) continue;
+      if (write !== r) { board[write][c] = g; board[r][c] = null; g.y = r - write; falls.push(tween(g, "y", 0, 120 + 45 * (write - r), (t) => t * t)); }
+      write--;
+    }
+    for (let r = write, n = 1; r >= 0; r--, n++) {
+      const g = { t: Math.floor(rand() * TYPES), x: 0, y: -(write + 1) - 0.3 * n, s: 1, a: 1 };
+      board[r][c] = g;
+      falls.push(tween(g, "y", 0, 160 + 45 * (write + 1), (t) => t * t));
+    }
+  }
+  await Promise.all(falls);
+}
+
+async function shuffle() {
+  floaters.push({ text: "SHUFFLE", t0: performance.now() });
+  await wait(300);
+  const fresh = newGrid();
+  board.forEach((row, r) => row.forEach((g, c) => { g.t = fresh[r][c]; g.s = 0; tween(g, "s", 1, 250); }));
+  await wait(260);
+}
+
+function end(won) {
+  if (state === "ended") return;
+  state = "ended";
+  endInfo = { won, t0: performance.now() };
+  if (typeof window.__onEnd === "function") window.__onEnd(won);
+}
+
+// ---- Store button ----
+function openStore() {
+  try {
+    if (window.mraid && typeof window.mraid.open === "function") window.mraid.open(STORE_URL);
+    else window.open(STORE_URL, "_blank");
+  } catch (e) { window.open(STORE_URL, "_blank"); }
+}
+
+// ---- Effects ----
+function burst(c, r, t) {
+  for (let i = 0; i < 7; i++) {
+    const a = rand() * Math.PI * 2, sp = 0.02 + rand() * 0.05;
+    particles.push({ x: c + 0.5, y: r + 0.5, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 0.03, life: 1, color: COLORS[t][0] });
+  }
+}
+
+// ---- Drawing ----
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = W * DPR; canvas.height = H * DPR;
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const hud = Math.min(110, H * 0.17), foot = Math.min(90, H * 0.13);
+  cell = Math.floor(Math.min((W - 24) / COLS, (H - hud - foot - 24) / ROWS));
+  ox = Math.floor((W - cell * COLS) / 2);
+  oy = Math.floor(hud + (H - hud - foot - cell * ROWS) / 2);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+function gemPath(t, cx, cy, R) {
+  ctx.beginPath();
+  if (t === 0) ctx.arc(cx, cy, R, 0, Math.PI * 2);
+  else if (t === 1) { ctx.moveTo(cx, cy - R); ctx.lineTo(cx + R, cy); ctx.lineTo(cx, cy + R); ctx.lineTo(cx - R, cy); }
+  else if (t === 2) { const s = R * 0.85; roundRect(cx - s, cy - s, s * 2, s * 2, R * 0.25); return; }
+  else if (t === 3) { ctx.moveTo(cx, cy - R); ctx.lineTo(cx + R * 0.95, cy + R * 0.75); ctx.lineTo(cx - R * 0.95, cy + R * 0.75); }
+  else for (let i = 0; i < 6; i++) { const a = Math.PI / 6 + i * Math.PI / 3; ctx[i ? "lineTo" : "moveTo"](cx + R * Math.cos(a), cy + R * Math.sin(a)); }
+  ctx.closePath();
+}
+
+function drawGem(t, cx, cy, R, alpha = 1) {
+  if (R <= 0.5) return;
+  ctx.save(); ctx.globalAlpha = alpha;
+  const grad = ctx.createRadialGradient(cx - R * 0.35, cy - R * 0.4, R * 0.1, cx, cy, R * 1.1);
+  grad.addColorStop(0, "#fff"); grad.addColorStop(0.25, COLORS[t][0]); grad.addColorStop(1, COLORS[t][1]);
+  gemPath(t, cx, cy, R); ctx.fillStyle = grad; ctx.fill();
+  ctx.lineWidth = Math.max(1.5, R * 0.08); ctx.strokeStyle = "rgba(255,255,255,0.55)"; ctx.stroke();
+  ctx.restore();
+}
+
+function button(label, cx, cy, w, h, pulse) {
+  const s = 1 + (pulse ? 0.05 * Math.sin(performance.now() / 180) : 0);
+  const bw = w * s, bh = h * s, x = cx - bw / 2, y = cy - bh / 2;
+  roundRect(x, y + 4, bw, bh, bh / 2); ctx.fillStyle = "#1f7a33"; ctx.fill();
+  roundRect(x, y, bw, bh, bh / 2);
+  const g = ctx.createLinearGradient(0, y, 0, y + bh); g.addColorStop(0, "#7cf28d"); g.addColorStop(1, "#2fb24a");
+  ctx.fillStyle = g; ctx.fill();
+  ctx.fillStyle = "#fff"; ctx.font = `800 ${Math.round(bh * 0.42)}px system-ui, sans-serif`;
+  ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(label, cx, cy + 1);
+  return { x, y, w: bw, h: bh };
+}
+
+function draw(now) {
+  const bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, "#3a1c71"); bg.addColorStop(1, "#1b1036");
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  // HUD: goal and moves
+  const hudY = Math.min(55, H * 0.085), R = Math.min(22, cell * 0.36);
+  ctx.textBaseline = "middle"; ctx.fillStyle = "#fff";
+  drawGem(GOAL_TYPE, W / 2 - 70, hudY, R);
+  ctx.font = `800 ${Math.round(R * 1.2)}px system-ui, sans-serif`; ctx.textAlign = "left";
+  ctx.fillText(`${Math.max(0, GOAL_COUNT - collected)}`, W / 2 - 70 + R + 8, hudY);
+  ctx.textAlign = "right"; ctx.font = `600 ${Math.round(R * 0.7)}px system-ui, sans-serif`;
+  ctx.fillText("MOVES", W / 2 + 58, hudY - R * 0.55);
+  ctx.font = `800 ${Math.round(R * 1.2)}px system-ui, sans-serif`;
+  ctx.fillStyle = movesLeft <= 3 ? "#ff8fa3" : "#fff";
+  ctx.fillText(String(movesLeft), W / 2 + 58, hudY + R * 0.35);
+  // goal progress bar
+  const bw = Math.min(260, W * 0.7), bx = W / 2 - bw / 2, by = hudY + R + 12;
+  roundRect(bx, by, bw, 8, 4); ctx.fillStyle = "rgba(255,255,255,0.18)"; ctx.fill();
+  roundRect(bx, by, Math.max(8, bw * collected / GOAL_COUNT), 8, 4); ctx.fillStyle = COLORS[GOAL_TYPE][0]; ctx.fill();
+
+  // board
+  roundRect(ox - 8, oy - 8, cell * COLS + 16, cell * ROWS + 16, 16); ctx.fillStyle = "rgba(10,4,30,0.55)"; ctx.fill();
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    if ((r + c) % 2) { ctx.fillStyle = "rgba(255,255,255,0.05)"; ctx.fillRect(ox + c * cell, oy + r * cell, cell, cell); }
+  }
+  ctx.save(); ctx.beginPath(); ctx.rect(ox - 8, oy - 8, cell * COLS + 16, cell * ROWS + 16); ctx.clip();
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const g = board[r][c]; if (!g) continue;
+    const cx = ox + (c + 0.5 + g.x) * cell, cy = oy + (r + 0.5 + g.y) * cell;
+    let rad = cell * 0.38 * g.s;
+    if (selected && selected.r === r && selected.c === c) {
+      rad *= 1.12 + 0.04 * Math.sin(now / 120);
+      roundRect(ox + c * cell + 3, oy + r * cell + 3, cell - 6, cell - 6, 10);
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 3; ctx.stroke();
+    }
+    drawGem(g.t, cx, cy, rad);
+  }
+  ctx.restore();
+
+  // particles
+  particles = particles.filter((p) => (p.life -= 0.03) > 0);
+  for (const p of particles) {
+    p.x += p.vx; p.y += p.vy; p.vy += 0.003;
+    ctx.globalAlpha = p.life; ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(ox + p.x * cell, oy + p.y * cell, cell * 0.07, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // combo text
+  floaters = floaters.filter((f) => now - f.t0 < 900);
+  for (const f of floaters) {
+    const k = (now - f.t0) / 900;
+    ctx.globalAlpha = 1 - k; ctx.fillStyle = "#ffe066"; ctx.strokeStyle = "#6a1b9a"; ctx.lineWidth = 6;
+    ctx.font = `900 ${Math.round(cell * 0.75)}px system-ui, sans-serif`; ctx.textAlign = "center";
+    const y = oy + cell * ROWS / 2 - k * cell;
+    ctx.strokeText(f.text, W / 2, y); ctx.fillText(f.text, W / 2, y);
+  }
+  ctx.globalAlpha = 1;
+
+  // hint
+  if (state === "idle" && now - lastInput > (collected === 0 && movesLeft === MOVES ? 600 : HINT_AFTER_MS)) {
+    const mv = findMove(types(board));
+    if (mv) {
+      const k = ((now - lastInput) % 1400) / 1400, e = k < 0.6 ? k / 0.6 : 1;
+      const x = ox + (mv.a.c + 0.5 + (mv.b.c - mv.a.c) * e) * cell, y = oy + (mv.a.r + 0.5 + (mv.b.r - mv.a.r) * e) * cell;
+      ctx.globalAlpha = k < 0.85 ? 1 : (1 - k) / 0.15;
+      ctx.beginPath(); ctx.arc(x, y, cell * 0.3, 0, Math.PI * 2); ctx.fillStyle = "rgba(255,255,255,0.35)"; ctx.fill();
+      ctx.beginPath(); ctx.arc(x, y, cell * 0.16, 0, Math.PI * 2); ctx.fillStyle = "#fff"; ctx.fill();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  // install button
+  const footY = Math.min(H - 45, oy + cell * ROWS + (H - oy - cell * ROWS) / 2);
+  if (state !== "ended") ctaRect = button("PLAY FREE", W / 2, footY, Math.min(220, W * 0.6), 52, false);
+
+  // end card
+  if (state === "ended") {
+    const k = Math.min(1, (now - endInfo.t0) / 350);
+    ctx.fillStyle = `rgba(12,5,30,${0.82 * k})`; ctx.fillRect(0, 0, W, H);
+    ctx.globalAlpha = k; ctx.textAlign = "center"; ctx.fillStyle = "#fff";
+    ctx.font = `900 ${Math.round(Math.min(44, W * 0.1))}px system-ui, sans-serif`;
+    ctx.fillText(endInfo.won ? "Level complete!" : "So close!", W / 2, H * 0.32);
+    ctx.font = `600 ${Math.round(Math.min(20, W * 0.05))}px system-ui, sans-serif`; ctx.fillStyle = "#d9c6ff";
+    ctx.fillText(endInfo.won ? "500 more levels are waiting." : "Keep going in the full game.", W / 2, H * 0.32 + 44);
+    drawGem(GOAL_TYPE, W / 2, H * 0.47, Math.min(48, W * 0.12) * (1 + 0.06 * Math.sin(now / 200)));
+    ctaRect = button("PLAY NOW", W / 2, H * 0.63, Math.min(260, W * 0.7), 62, true);
+    ctx.font = `600 16px system-ui, sans-serif`; ctx.fillStyle = "rgba(255,255,255,0.7)";
+    ctx.fillText("Replay", W / 2, H * 0.63 + 64);
+    replayRect = { x: W / 2 - 50, y: H * 0.63 + 48, w: 100, h: 32 };
+    ctx.globalAlpha = 1;
+  }
+}
+
+// ---- Input (swipe or tap two neighbours) ----
+let down = null;
+const inside = (p, r) => r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+const cellAt = (p) => {
+  const c = Math.floor((p.x - ox) / cell), r = Math.floor((p.y - oy) / cell);
+  return r >= 0 && r < ROWS && c >= 0 && c < COLS ? { r, c } : null;
+};
+const point = (e) => ({ x: e.clientX, y: e.clientY });
+
+canvas.addEventListener("pointerdown", (e) => {
+  const p = point(e);
+  lastInput = performance.now();
+  if (inside(p, ctaRect)) return openStore();
+  if (state === "ended") { if (inside(p, replayRect)) reset(); return; }
+  const at = cellAt(p);
+  if (!at || state !== "idle") return;
+  if (selected && Math.abs(selected.r - at.r) + Math.abs(selected.c - at.c) === 1) { trySwap(selected, at); down = null; return; }
+  selected = at; down = { p, at };
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (!down || state !== "idle") return;
+  const p = point(e), dx = p.x - down.p.x, dy = p.y - down.p.y;
+  if (Math.max(Math.abs(dx), Math.abs(dy)) < cell * 0.35) return;
+  const to = Math.abs(dx) > Math.abs(dy) ? { r: down.at.r, c: down.at.c + Math.sign(dx) } : { r: down.at.r + Math.sign(dy), c: down.at.c };
+  if (to.r >= 0 && to.r < ROWS && to.c >= 0 && to.c < COLS) trySwap(down.at, to);
+  down = null;
+});
+window.addEventListener("pointerup", () => { down = null; });
+window.addEventListener("resize", resize);
+
+// ---- Loop ----
+function frame(now) {
+  runTweens(now);
+  if (state !== "ended" && (now - startTime) / 1000 > SESSION_SECONDS && state === "idle") end(collected >= GOAL_COUNT);
+  draw(now);
+  requestAnimationFrame(frame);
+}
+
+function start() { resize(); reset(); requestAnimationFrame(frame); }
+
+// wait for MRAID if running inside an ad SDK
+if (window.mraid && window.mraid.getState && window.mraid.getState() === "loading") window.mraid.addEventListener("ready", start);
+else start();
+
+// for testing in the console
+window.__game = { findMatches, findMove, newGrid, swapped, types, trySwap, get board() { return board; },
+  get state() { return state; }, get collected() { return collected; }, get movesLeft() { return movesLeft; }, openStore };
+</script>
+</body>
+</html>
