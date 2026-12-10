@@ -1,6 +1,6 @@
 # Sparkle Swap
 
-A short match-3 playable ad in a single HTML file (canvas + plain JavaScript, no libraries or images). Open `index.html` in a browser to play.
+A short match-3 playable ad in a single HTML file (canvas + plain JavaScript, no libraries or images). Play it here: https://ifnotzaid.github.io/sparkle-swap-playable/ (or open `index.html` in a browser).
 
 Size: about 19 KB (6.5 KB gzipped).
 
